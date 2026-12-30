@@ -6,13 +6,18 @@ on:
       platform:
         description: "platforms/<name>.mk 的名称"
         required: true
-        default: plr110
+        default: pjz110
       failover:
         description: "1 = 交接失败时降级进 Linux"
         required: false
         default: "1"
       package_boot:
         description: "同时打包 boot.img（需要 AGE_BOOT_TEMPLATE_URL secret）"
+        required: false
+        type: boolean
+        default: false
+      build_ringmap:
+        description: "同时构建 age_ring_map.ko（需要 dist/<platform>/vmlinux.btf 与至少一个 stock .ko）"
         required: false
         type: boolean
         default: false
@@ -54,15 +59,30 @@ jobs:
       - name: Provide kernel image
         env:
           KERNEL_URL: ${{ secrets.AGE_KERNEL_URL }}
+          DOWNLOAD_TOKEN: ${{ secrets.AGE_DOWNLOAD_TOKEN }}
+          PLATFORM: ${{ inputs.platform }}
         run: |
-          if [ -f kernel ]; then
-            echo "using kernel checked into the repository"
+          download() {
+            if [ -n "$DOWNLOAD_TOKEN" ]; then
+              curl -fL --retry 3 --retry-delay 2 \
+                -H "Authorization: Bearer $DOWNLOAD_TOKEN" \
+                -H "Accept: application/octet-stream" "$1" -o "$2"
+            else
+              curl -fL --retry 3 --retry-delay 2 "$1" -o "$2"
+            fi
+          }
+          mkdir -p "dist/$PLATFORM"
+          if [ -f "dist/$PLATFORM/kernel" ]; then
+            echo "using dist/$PLATFORM/kernel checked into the repository"
+          elif [ -f kernel ]; then
+            echo "using kernel from repository root"
+            cp kernel "dist/$PLATFORM/kernel"
           else
-            : "${KERNEL_URL:?set secret AGE_KERNEL_URL or commit a kernel file}"
-            curl -fL --retry 3 --retry-delay 2 "$KERNEL_URL" -o kernel
+            : "${KERNEL_URL:?set secret AGE_KERNEL_URL or commit dist/$PLATFORM/kernel}"
+            download "$KERNEL_URL" "dist/$PLATFORM/kernel"
           fi
-          test -s kernel
-          ls -l kernel
+          test -s "dist/$PLATFORM/kernel"
+          ls -l "dist/$PLATFORM/kernel"
 
       - name: Build and verify firmware
         env:
@@ -70,8 +90,8 @@ jobs:
           FAILOVER: ${{ inputs.failover }}
         run: |
           export PATH="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
-          make PLATFORM="$PLATFORM" AGE_FAILOVER="$FAILOVER" -j"$(nproc)" all
-          make PLATFORM="$PLATFORM" AGE_FAILOVER="$FAILOVER" verify
+          make PLATFORM="$PLATFORM" KERNEL_IMAGE="dist/$PLATFORM/kernel" AGE_FAILOVER="$FAILOVER" -j"$(nproc)" all
+          make PLATFORM="$PLATFORM" KERNEL_IMAGE="dist/$PLATFORM/kernel" AGE_FAILOVER="$FAILOVER" verify
 
       - name: Repack boot image (optional)
         if: ${{ inputs.package_boot }}
@@ -79,10 +99,17 @@ jobs:
           PLATFORM: ${{ inputs.platform }}
           FAILOVER: ${{ inputs.failover }}
           BOOT_URL: ${{ secrets.AGE_BOOT_TEMPLATE_URL }}
+          DOWNLOAD_TOKEN: ${{ secrets.AGE_DOWNLOAD_TOKEN }}
         run: |
           : "${BOOT_URL:?set secret AGE_BOOT_TEMPLATE_URL to a stock boot v4 image}"
-          curl -fL --retry 3 --retry-delay 2 "$BOOT_URL" -o boot_stock.img
-          make PLATFORM="$PLATFORM" AGE_FAILOVER="$FAILOVER" unsigned-boot \
+          if [ -n "$DOWNLOAD_TOKEN" ]; then
+            curl -fL --retry 3 --retry-delay 2 \
+              -H "Authorization: Bearer $DOWNLOAD_TOKEN" \
+              -H "Accept: application/octet-stream" "$BOOT_URL" -o boot_stock.img
+          else
+            curl -fL --retry 3 --retry-delay 2 "$BOOT_URL" -o boot_stock.img
+          fi
+          make PLATFORM="$PLATFORM" KERNEL_IMAGE="dist/$PLATFORM/kernel" AGE_FAILOVER="$FAILOVER" unsigned-boot \
                BOOT_TEMPLATE=boot_stock.img \
                BOOT_OUTPUT="age_${PLATFORM}_boot.img"
 
@@ -95,5 +122,58 @@ jobs:
             outer_shell.bin
             inner_shell.bin
             age_*_boot.img
+          if-no-files-found: error
+          retention-days: 7
+
+  ringmap:
+    if: ${{ inputs.build_ringmap }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install python tools
+        run: python3 -m pip install --quiet pyelftools
+
+      - name: Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27d
+          add-to-path: true
+
+      - name: Extract GKI ABI and build ringmap
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          export PATH="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          D="dist/$PLATFORM"
+          OUT="$D/ringmap-generated"
+          [ -f "$D/vmlinux.btf" ] || { echo "missing $D/vmlinux.btf" >&2; exit 1; }
+          [ -f "$D/kernel" ] || { echo "missing $D/kernel" >&2; exit 1; }
+          KOS=""
+          for k in "$D"/*.ko; do
+            [ -e "$k" ] || continue
+            case "$(basename "$k")" in age_ring_map.ko) continue ;; esac
+            KOS="$KOS --ko $k"
+          done
+          [ -n "$KOS" ] || { echo "need at least one stock .ko in $D" >&2; exit 1; }
+          python3 host/linux-6.6/ringmap/standalone/extract_gki_abi.py \
+            --btf "$D/vmlinux.btf" --kernel "$D/kernel" $KOS \
+            --ipc-phys 0xAF000000 --ipc-size 0xC00000 \
+            --major 233 --minor 0 --name msm_smem --out-dir "$OUT"
+          make -C host/linux-6.6/ringmap/standalone clean
+          make -C host/linux-6.6/ringmap/standalone ABI_DIR="$PWD/$OUT"
+          cp host/linux-6.6/ringmap/standalone/age_ring_map.ko "$D/age_ring_map.ko"
+          clang --target=aarch64-linux-android30 -O2 -static -Iinclude -I. \
+            host/age-ring/age_bridge.c -o "$D/age_bridge"
+
+      - name: Upload ringmap
+        uses: actions/upload-artifact@v4
+        with:
+          name: age-ringmap-${{ inputs.platform }}
+          path: |
+            dist/${{ inputs.platform }}/age_ring_map.ko
+            dist/${{ inputs.platform }}/age_bridge
           if-no-files-found: error
           retention-days: 7
