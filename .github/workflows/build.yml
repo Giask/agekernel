@@ -1,0 +1,99 @@
+name: age-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "platforms/<name>.mk 的名称"
+        required: true
+        default: plr110
+      failover:
+        description: "1 = 交接失败时降级进 Linux"
+        required: false
+        default: "1"
+      package_boot:
+        description: "同时打包 boot.img（需要 AGE_BOOT_TEMPLATE_URL secret）"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: age-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make python3 curl
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-none
+
+      - name: Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27d
+          add-to-path: true
+
+      # 内核镜像来源二选一：
+      #   1) fork 仓库根部已提交名为 kernel 的文件；
+      #   2) 仓库 secret AGE_KERNEL_URL 指向可下载的 kernel Image。
+      - name: Provide kernel image
+        env:
+          KERNEL_URL: ${{ secrets.AGE_KERNEL_URL }}
+        run: |
+          if [ -f kernel ]; then
+            echo "using kernel checked into the repository"
+          else
+            : "${KERNEL_URL:?set secret AGE_KERNEL_URL or commit a kernel file}"
+            curl -fL --retry 3 --retry-delay 2 "$KERNEL_URL" -o kernel
+          fi
+          test -s kernel
+          ls -l kernel
+
+      - name: Build and verify firmware
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          FAILOVER: ${{ inputs.failover }}
+        run: |
+          export PATH="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          make PLATFORM="$PLATFORM" AGE_FAILOVER="$FAILOVER" -j"$(nproc)" all
+          make PLATFORM="$PLATFORM" AGE_FAILOVER="$FAILOVER" verify
+
+      - name: Repack boot image (optional)
+        if: ${{ inputs.package_boot }}
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          FAILOVER: ${{ inputs.failover }}
+          BOOT_URL: ${{ secrets.AGE_BOOT_TEMPLATE_URL }}
+        run: |
+          : "${BOOT_URL:?set secret AGE_BOOT_TEMPLATE_URL to a stock boot v4 image}"
+          curl -fL --retry 3 --retry-delay 2 "$BOOT_URL" -o boot_stock.img
+          make PLATFORM="$PLATFORM" AGE_FAILOVER="$FAILOVER" unsigned-boot \
+               BOOT_TEMPLATE=boot_stock.img \
+               BOOT_OUTPUT="age_${PLATFORM}_boot.img"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: age-firmware-${{ inputs.platform }}
+          path: |
+            arrogance_firmware.bin
+            outer_shell.bin
+            inner_shell.bin
+            age_*_boot.img
+          if-no-files-found: error
+          retention-days: 7
